@@ -64,6 +64,23 @@ do
   end
 end
 
+-- qmlls: respeta QML_IMPORT_PATH del entorno (-E) para que resuelva
+-- modulos de sistema (Qt6/KDE: /usr/lib/qt6/qml, org.kde.kwin...).
+-- QMLLS_BUILD_DIRS queda por proyecto (direnv o .qmlls.ini con buildDir),
+-- no global: un path fijo romperia otros proyectos.
+do
+  local qml_import = vim.env.QML_IMPORT_PATH or ""
+  if qml_import == "" then
+    qml_import = "/usr/lib/qt6/qml"
+  elseif not qml_import:find("/usr/lib/qt6/qml", 1, true) then
+    qml_import = "/usr/lib/qt6/qml:" .. qml_import
+  end
+  vim.lsp.config("qmlls", {
+    cmd = { "qmlls", "-E" },
+    cmd_env = { QML_IMPORT_PATH = qml_import },
+  })
+end
+
 -- angularls: prefiere el ngserver DEL PROYECTO (node_modules/.bin/ngserver)
 -- cuando existe, porque su major coincide con @angular/core del proyecto.
 -- El ngserver global de Mason (v22) sobre un proyecto v21 rompe el gd en
