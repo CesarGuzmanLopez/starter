@@ -64,11 +64,58 @@ do
   end
 end
 
+-- QML/JS para ts_ls: el dialecto de imports de QML (.import / import "x.js" as Y)
+-- no es ECMAScript y tsserver solo genera ruido TS1005 ("';' expected"). La senal
+-- de "proyecto QML" es un .qml/qmldir hermano en el directorio del buffer: asi un
+-- .js normal (sin QML al lado) conserva ts_ls aunque su repo no traiga package.json.
+do
+  local function near_qml(path)
+    local dir = vim.fn.fnamemodify(path, ":h")
+    return vim.fn.glob(dir .. "/*.qml") ~= "" or vim.fn.glob(dir .. "/qmldir") ~= ""
+  end
+  vim.api.nvim_create_autocmd("LspAttach", {
+    callback = function(args)
+      local client = vim.lsp.get_client_by_id(args.data.client_id)
+      if not client or client.name ~= "ts_ls" then
+        return
+      end
+      local ft = vim.bo[args.buf].filetype
+      if ft ~= "javascript" and ft ~= "javascriptreact" then
+        return
+      end
+      if near_qml(vim.api.nvim_buf_get_name(args.buf)) then
+        client:stop()
+      end
+    end,
+  })
+end
+
 -- qmlls: respeta QML_IMPORT_PATH del entorno (-E) para que resuelva
 -- modulos de sistema (Qt6/KDE: /usr/lib/qt6/qml, org.kde.kwin...).
 -- QMLLS_BUILD_DIRS queda por proyecto (direnv o .qmlls.ini con buildDir),
 -- no global: un path fijo romperia otros proyectos.
+-- IMPORTANTE: usar SIEMPRE el qmlls del sistema (/usr/lib/qt6/bin), que
+-- coincide con la version de los modulos instalados. El "qmlls (standalone)"
+-- de Mason (0.6) es pre-"export X.Y" en qmldir y suelta falsos positivos del
+-- estilo "6.12 is listed as component ... but does not exist" sobre cualquier
+-- modulo de Qt >= 6.5.
 do
+  -- Deteccion dinamica (regla AGENTS.md del repo: sin rutas hardcodeadas):
+  -- $QT6_BIN (convencion de scripts/verify.sh de kube-effect), ruta estandar
+  -- Linux donde vive el qmlls emparejado con los modulos de sistema, y ultimo
+  -- PATH. Se evita el "qmlls (standalone)" de Mason porque su parser es pre-
+  -- "export X.Y" y genera falsos positivos sobre modulos de Qt >= 6.5.
+  local function qt6(name)
+    local cands = { (vim.env.QT6_BIN or "/usr/lib/qt6/bin") .. "/" .. name, vim.fn.exepath(name) }
+    for _, c in ipairs(cands) do
+      if c and c ~= "" and vim.uv.fs_stat(c) then
+        return c
+      end
+    end
+    return name
+  end
+  local qmls = qt6 "qmlls"
+  local qmlint = vim.env.QMLLINT_BIN or qt6 "qmllint"
   local qml_import = vim.env.QML_IMPORT_PATH or ""
   if qml_import == "" then
     qml_import = "/usr/lib/qt6/qml"
@@ -76,9 +123,60 @@ do
     qml_import = "/usr/lib/qt6/qml:" .. qml_import
   end
   vim.lsp.config("qmlls", {
-    cmd = { "qmlls", "-E" },
+    cmd = { qmls, "-E" },
     cmd_env = { QML_IMPORT_PATH = qml_import },
   })
+
+  -- QML/JS: qmlls solo lintea documentos QML (doc.qt.io, 6.12), nunca .js.
+  -- qmllint del sistema SI parsea el dialecto (.import / import "x.js" as Y),
+  -- asi que se usa como linter externo al abrir/guardar .js que viven junto a
+  -- .qml (proyecto QML). Sin plugin: diagnostico externo por namespace.
+  if qmlint and #qmlint > 0 then
+    local ns = vim.api.nvim_create_namespace "qmllint_js"
+    vim.api.nvim_create_autocmd({ "BufWritePost", "BufReadPost" }, {
+      pattern = "*.js",
+      callback = function(args)
+        local buf = args.buf
+        if not vim.bo[buf].filetype:match "^javascript" then
+          return
+        end
+        local file = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":p")
+        local dir = vim.fn.fnamemodify(file, ":h")
+        if vim.fn.glob(dir .. "/*.qml") == "" and vim.fn.glob(dir .. "/qmldir") == "" then
+          return
+        end
+        vim.system({ qmlint, "-I", qml_import, file }, { text = true }, function(res)
+          vim.schedule(function()
+            local out = res
+            if not vim.api.nvim_buf_is_valid(buf) then
+              return
+            end
+            local diags = {}
+            local raw = (out.stdout or "") .. "\n" .. (out.stderr or "")
+            for line in raw:gmatch "[^\n]+" do
+              local sev = line:match "^(%w+): "
+              local f, l, c, rest
+              if sev == "Warning" or sev == "Error" then
+                f, l, c, rest = line:match "^%w+: (.*):(%d+):(%d+): (.+)$"
+              end
+              if f and vim.fs.normalize(f) == vim.fs.normalize(file) then
+                local msg = (rest:gsub(" %[%a[%a-]*%]$", ""))
+                diags[#diags + 1] = {
+                  severity = sev == "Error" and vim.diagnostic.severity.ERROR or vim.diagnostic.severity.WARN,
+                  lnum = tonumber(l) - 1,
+                  col = tonumber(c) - 1,
+                  end_lnum = tonumber(l) - 1,
+                  message = msg,
+                  source = "qmllint",
+                }
+              end
+            end
+            vim.diagnostic.set(ns, buf, diags, {})
+          end)
+        end)
+      end,
+    })
+  end
 end
 
 -- angularls: prefiere el ngserver DEL PROYECTO (node_modules/.bin/ngserver)
