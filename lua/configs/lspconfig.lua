@@ -123,8 +123,25 @@ do
     qml_import = "/usr/lib/qt6/qml:" .. qml_import
   end
   vim.lsp.config("qmlls", {
-    cmd = { qmls, "-E" },
-    cmd_env = { QML_IMPORT_PATH = qml_import },
+    cmd = function(dispatchers, config)
+      local argv = { qmls, "-E" }
+      local root = (config and config.root_dir) or vim.fn.getcwd()
+      -- stub de typeinfo para org.kde.kwin (no tiene qmldir en disco: upstream
+      -- lo enlaza en kwin_wayland con QT_NO_PLUGIN). Si el proyecto lo trae
+      -- (p. ej. kube-effect: tools/kwin-stub), entra por -I: qmlls 6.12
+      -- desatiende el importPaths del .qmlls.ini cuando el server corre -E
+      -- con QML_IMPORT_PATH en el entorno. Ruta computada en runtime: nada
+      -- absoluto en el repo.
+      local stub = vim.fs.joinpath(root, "tools", "kwin-stub")
+      if vim.uv.fs_stat(vim.fs.joinpath(stub, "org", "kde", "kwin", "qmldir")) then
+        argv[#argv + 1] = "-I"
+        argv[#argv + 1] = stub
+      end
+      return vim.lsp.rpc.start(argv, dispatchers, {
+        cwd = root,
+        env = { QML_IMPORT_PATH = qml_import },
+      })
+    end,
   })
 
   -- QML/JS: qmlls solo lintea documentos QML (doc.qt.io, 6.12), nunca .js.
