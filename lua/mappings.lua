@@ -197,14 +197,118 @@ local function buscar_clave_proyecto()
   return true
 end
 
+-- QML/JS: `Alias.miembro` donde Alias viene de `import "..." as Alias`
+-- (QML) o `.import "..." as Alias` (JS con dialecto QML). qmlls 6.12 no
+-- resuelve definiciones dentro de .js importados y ts_ls esta desenganchado
+-- a proposito en proyectos QML, asi que se resuelve a mano: se busca el
+-- import del alias en el buffer, se abre el .js y se salta a
+-- `function miembro` (o se muestra quickfix con las coincidencias).
+-- Definiciones de `name` en un fichero: function, declaracion con `=`,
+-- clave de objeto/enum con `:` (p. ej. `Cylinder: 1`), id/propiedad QML.
+-- Si no hay definicion, devuelve menciones (tope 20) para quickfix.
+local function buscar_def_en_archivo(file, name)
+  if vim.fn.filereadable(file) == 0 then return {} end
+  local pat = name:gsub("(%W)", "%%%1")
+  local hits, rest = {}, {}
+  for i, l in ipairs(vim.fn.readfile(file)) do
+    if l:match("^%s*function%s+" .. pat .. "%s*%(")
+      or l:match("^%s*%a[%w_]*%s+" .. pat .. "%s*=")
+      or l:match("^%s*" .. pat .. "%s*[:=]")
+      or l:match("^%s*id%s*:%s*" .. pat .. "%s*$")
+      or l:match("^%s*property%s+%a[%w_]*%s+" .. pat .. "%s*[:={;]") then
+      hits[#hits + 1] = { filename = file, lnum = i, col = (l:find(name, 1, true) or 1), text = l }
+    elseif l:find(name, 1, true) and #rest < 20 then
+      rest[#rest + 1] = { filename = file, lnum = i, col = (l:find(name, 1, true) or 1), text = l }
+    end
+  end
+  if #hits > 0 then return hits end
+  return rest
+end
+
+local function buscar_js_importado(bufnr)
+  local ft = vim.bo[bufnr].filetype
+  if ft ~= "qml" and not ft:match("^javascript") then return false end
+  local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+  local bufline = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
+  local alias, member = bufline:sub(1, col + 1):match("([%w_]+)%.([%w_]+)%s*%(")
+  if not alias then
+    -- OJO: `a, b = f() or g()` pierde el 2o valor (or ajusta a uno);
+    -- la alternativa va en sentencia separada.
+    alias, member = bufline:match("([%w_]+)%.([%w_]+)")
+  end
+  local here = vim.api.nvim_buf_get_name(bufnr)
+  local title, hits
+  if alias and member then
+    local imp
+    for _, l in ipairs(vim.api.nvim_buf_get_lines(bufnr, 0, -1, false)) do
+      local p, a = l:match("^%s*%.?import%s+[\"']([^\"']+)[\"']%s+[aA][sS]%s+([%w_]+)")
+      if a == alias then imp = p break end
+    end
+    if imp and imp:match("%.js$") then
+      local base = vim.fn.fnamemodify(here, ":p:h")
+      local file = vim.fn.fnamemodify(base .. "/" .. imp, ":p")
+      title = alias .. "." .. member
+      hits = buscar_def_en_archivo(file, member)
+    end
+  end
+  if not hits or #hits == 0 then
+    -- Sin import: objeto/funcion/id local (p. ej. `Shape.Cylinder` con
+    -- `const Shape = {...}` en el mismo fichero) o palabra suelta.
+    local name = member or vim.fn.expand("<cword>")
+    if name == nil or name == "" then return false end
+    -- Sin identificador (llave, operador, numero) no hay a donde saltar:
+    -- antes abria un quickfix basura con la puntuacion.
+    if not name:match("^[%w_]+$") then return false end
+    title = name
+    hits = buscar_def_en_archivo(here, name)
+  end
+  if not hits or #hits == 0 then return false end
+  if #hits == 1 then
+    local h = hits[1]
+    if h.filename ~= here then
+      vim.cmd("edit " .. vim.fn.fnameescape(h.filename))
+    end
+    vim.api.nvim_win_set_cursor(0, { h.lnum, h.col - 1 })
+    vim.cmd("normal! zz")
+  else
+    vim.fn.setqflist({}, " ", { title = title, items = hits })
+    vim.cmd("copen")
+  end
+  return true
+end
+
+-- Referencias sin LSP (JS/QML sin servidor): grep del simbolo en el proyecto.
+local function buscar_referencias(bufnr)
+  local ft = vim.bo[bufnr].filetype
+  if ft ~= "qml" and not ft:match("^javascript") then return false end
+  local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+  local bufline = vim.api.nvim_buf_get_lines(bufnr, row - 1, row, false)[1] or ""
+  local alias, member = bufline:sub(1, col + 1):match("([%w_]+)%.([%w_]+)%s*%(")
+  if not alias then
+    alias, member = bufline:match("([%w_]+)%.([%w_]+)")
+  end
+  local name = member or vim.fn.expand("<cword>")
+  if name == nil or name == "" or not name:match("^[%w_]+$") then return false end
+  if vim.fn.executable("rg") == 0 then return false end
+  local out = vim.fn.systemlist({ "rg", "--vimgrep", "--smart-case", "-w", name, raiz_proyecto() })
+  if vim.v.shell_error ~= 0 or #out == 0 then return false end
+  local items = {}
+  for _, l in ipairs(out) do
+    local f, ln, co, txt = l:match("^(.-):(%d+):(%d+):(.*)$")
+    if f then items[#items + 1] = { filename = f, lnum = tonumber(ln), col = tonumber(co), text = txt } end
+  end
+  if #items == 0 then return false end
+  vim.fn.setqflist({}, " ", { title = "Referencias " .. name, items = items })
+  vim.cmd("copen")
+  return true
+end
+
 local function goto_definition()
   local bufnr = vim.api.nvim_get_current_buf()
   local enc = "utf-8"
-  for _, c in ipairs(vim.lsp.get_clients({ bufnr = bufnr })) do
-    if c:supports_method("textDocument/definition", bufnr) then
-      enc = c.offset_encoding
-      break
-    end
+  for _, c in ipairs(vim.lsp.get_clients({ bufnr = bufnr, method = "textDocument/definition" })) do
+    enc = c.offset_encoding
+    break
   end
   local params = vim.lsp.util.make_position_params(0, enc)
   local found = {}
@@ -233,7 +337,9 @@ local function goto_definition()
     return
   end
   if not buscar_clave_proyecto() then
-    vim.notify("Sin definición", vim.log.levels.INFO)
+    if not buscar_js_importado(bufnr) then
+      vim.notify("Sin definición", vim.log.levels.INFO)
+    end
   end
 end
 
@@ -250,12 +356,29 @@ vim.api.nvim_create_autocmd("LspAttach", {
     end
 
     -- Navegacion: definicion, hover, referencias
+    -- qmlls no implementa declaration/implementation/typeDefinition
+    -- (QML no tiene ese concepto): sin guard, vim.lsp suelta WARN
+    -- "method ... not supported" (p. ej. `gi` en kube-effect).
+    local function guarded(method, fn, label, fallback)
+      return function()
+        -- supports_method esta deprecado: se filtra por metodo en get_clients.
+        if #vim.lsp.get_clients({ bufnr = buf, method = method }) > 0 then
+          fn()
+          return
+        end
+        -- Sin proveedor: en QML/JS se intenta el fallback textual
+        -- (definicion para gd/gi/gD, grep para gr); si tampoco hay, INFO.
+        if not (fallback or buscar_js_importado)(buf) then
+          vim.notify(label .. ": sin proveedor LSP en este buffer", vim.log.levels.INFO)
+        end
+      end
+    end
     bmap("n", "gd", goto_definition, "Go to definition (LSP + i18n)")
-    bmap("n", "gD", vim.lsp.buf.declaration, "Go to declaration")
+    bmap("n", "gD", guarded("textDocument/declaration", vim.lsp.buf.declaration, "declaration"), "Go to declaration")
     bmap("n", "K", vim.lsp.buf.hover, "Hover documentation")
-    bmap("n", "gr", vim.lsp.buf.references, "References")
-    bmap("n", "gi", vim.lsp.buf.implementation, "Go to implementation")
-    bmap("n", "<leader>D", vim.lsp.buf.type_definition, "Go to type definition")
+    bmap("n", "gr", guarded("textDocument/references", vim.lsp.buf.references, "references", buscar_referencias), "References")
+    bmap("n", "gi", guarded("textDocument/implementation", vim.lsp.buf.implementation, "implementation"), "Go to implementation")
+    bmap("n", "<leader>D", guarded("textDocument/typeDefinition", vim.lsp.buf.type_definition, "Go to type definition"), "Go to type definition")
 
     -- Diagnosticos: navegar entre errores/warnings
     bmap("n", "[d", vim.diagnostic.goto_prev, "Previous diagnostic")
@@ -270,6 +393,40 @@ vim.api.nvim_create_autocmd("LspAttach", {
     end, "Rename symbol")
   end,
 })
+
+-------------------------------
+-- Docs del simbolo bajo el cursor (<leader>K): qmlls no documenta tipos
+-- C++ (QtQuick ni el stub org.kde.kwin: hover vacio, sin definiciones).
+-- KWinComponents.X -> api.kde.org; Math.X -> MDN; Component/onX ->
+-- qml-component; resto Qt -> buscador de doc.qt.io.
+-------------------------------
+local function abrir_docs_simbolo()
+  local row, col = unpack(vim.api.nvim_win_get_cursor(0))
+  local bufline = vim.api.nvim_get_current_line()
+  local kwin = bufline:match("KWinComponents%.([%w_]+)")
+  local alias, member = bufline:sub(1, col + 1):match("([%w_]+)%.([%w_]+)%s*%(")
+  if not alias then
+    alias, member = bufline:match("([%w_]+)%.([%w_]+)")
+  end
+  local name = member or vim.fn.expand("<cword>")
+  local url
+  if kwin then
+    url = "https://api.kde.org/qml-org-kde-kwin-" .. kwin:lower() .. ".html"
+  elseif alias == "Math" and member then
+    url = "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Math/" .. member
+  elseif name == "Component" or (name and name:match("^on[A-Z]")) then
+    url = "https://doc.qt.io/qt-6/qml-component.html"
+  elseif name and name ~= "" and name:match("^[%w_]+$") then
+    url = "https://doc.qt.io/qt-6/search-results.html?q=" .. name
+  end
+  if not url then
+    vim.notify("Sin simbolo documentable bajo el cursor", vim.log.levels.INFO)
+    return
+  end
+  vim.fn.jobstart({ "xdg-open", url }, { detach = true })
+  vim.notify(url, vim.log.levels.INFO)
+end
+map("n", "<leader>K", abrir_docs_simbolo, { desc = "Docs online del simbolo (KDE/Qt/MDN)" })
 
 -------------------------------
 -- i18n: ir a la clave de traducción bajo el cursor

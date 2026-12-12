@@ -66,13 +66,32 @@ end
 
 -- QML/JS para ts_ls: el dialecto de imports de QML (.import / import "x.js" as Y)
 -- no es ECMAScript y tsserver solo genera ruido TS1005 ("';' expected"). La senal
--- de "proyecto QML" es un .qml/qmldir hermano en el directorio del buffer: asi un
--- .js normal (sin QML al lado) conserva ts_ls aunque su repo no traiga package.json.
-do
-  local function near_qml(path)
-    local dir = vim.fn.fnamemodify(path, ":h")
-    return vim.fn.glob(dir .. "/*.qml") ~= "" or vim.fn.glob(dir .. "/qmldir") ~= ""
+-- de "proyecto QML" es un .qml/qmldir en el directorio del buffer o en un ancestro
+-- (domain/** no tiene .qml hermanos, pero ui/ si) o un .qmlls.ini en un ancestro:
+-- la busqueda sube hasta la raiz del repo (.git) y para ahi, asi un .js normal
+-- fuera de un proyecto QML conserva ts_ls aunque su repo no traiga package.json.
+local function near_qml(path)
+  local dir = vim.fn.fnamemodify(path, ":h")
+  while dir and dir ~= "" do
+    if
+      vim.fn.glob(dir .. "/*.qml") ~= ""
+      or vim.fn.glob(dir .. "/qmldir") ~= ""
+      or vim.uv.fs_stat(dir .. "/.qmlls.ini")
+    then
+      return true
+    end
+    if vim.uv.fs_stat(dir .. "/.git") then
+      break
+    end
+    local parent = vim.fn.fnamemodify(dir, ":h")
+    if parent == dir then
+      break
+    end
+    dir = parent
   end
+  return false
+end
+do
   vim.api.nvim_create_autocmd("LspAttach", {
     callback = function(args)
       local client = vim.lsp.get_client_by_id(args.data.client_id)
@@ -137,6 +156,14 @@ do
         argv[#argv + 1] = "-I"
         argv[#argv + 1] = stub
       end
+      -- Docs Qt offline (paquete qt6-doc): qmlls --doc-dir activa los
+      -- "documentation hints" en hover. Sin esto (o sin el paquete),
+      -- el hover sobre tipos Qt/C++ vuelve vacio.
+      local docdir = "/usr/share/doc/qt6"
+      if vim.uv.fs_stat(vim.fs.joinpath(docdir, "qtquick.qch")) then
+        argv[#argv + 1] = "--doc-dir"
+        argv[#argv + 1] = docdir
+      end
       return vim.lsp.rpc.start(argv, dispatchers, {
         cwd = root,
         env = { QML_IMPORT_PATH = qml_import },
@@ -146,8 +173,8 @@ do
 
   -- QML/JS: qmlls solo lintea documentos QML (doc.qt.io, 6.12), nunca .js.
   -- qmllint del sistema SI parsea el dialecto (.import / import "x.js" as Y),
-  -- asi que se usa como linter externo al abrir/guardar .js que viven junto a
-  -- .qml (proyecto QML). Sin plugin: diagnostico externo por namespace.
+  -- asi que se usa como linter externo al abrir/guardar .js de proyecto QML
+  -- (near_qml). Sin plugin: diagnostico externo por namespace.
   if qmlint and #qmlint > 0 then
     local ns = vim.api.nvim_create_namespace "qmllint_js"
     vim.api.nvim_create_autocmd({ "BufWritePost", "BufReadPost" }, {
@@ -158,8 +185,7 @@ do
           return
         end
         local file = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":p")
-        local dir = vim.fn.fnamemodify(file, ":h")
-        if vim.fn.glob(dir .. "/*.qml") == "" and vim.fn.glob(dir .. "/qmldir") == "" then
+        if not near_qml(file) then
           return
         end
         vim.system({ qmlint, "-I", qml_import, file }, { text = true }, function(res)
